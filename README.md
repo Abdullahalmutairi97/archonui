@@ -92,6 +92,21 @@ session, Shift+Tab switch mode, Esc stop. All rebindable in Settings.
 
 **Your files** live in `~/.config/archonui` (settings, projects, `themes/`, `backgrounds/`).
 
+## How it works
+
+- **One event model for five agents.** Each CLI prints its own JSON event stream (Claude Code and Gemini
+  `stream-json`, Codex, OpenCode, Pi). `src/engine/parse.rs` turns all of them into one typed `Out` event,
+  so the chat UI, usage footer and session store never care which agent is running. That is also what lets
+  a conversation switch agents mid-session (`src/engine/handoff.rs`).
+- **Native UI.** Built on [GPUI](https://www.gpui.rs), the GPU-rendered UI framework from the Zed editor.
+  The editor uses a rope text buffer (`ropey`) with `syntect` highlighting; the terminal is a VT100 emulator
+  (`vt100`) on a real pseudo-terminal (`portable-pty`).
+- **Remote mode.** A host streams chats to other devices over WebSockets (`tungstenite`) with a small,
+  versioned JSON protocol: a snapshot first, then every event of the turn (`src/remote/proto.rs`). Devices
+  find each other over Tailscale.
+- **Tests.** About 850 unit tests, plus an end-to-end test that drives the real binary with a fake agent.
+  GitHub Actions builds and tests every push to `main`, and tagged versions are released automatically.
+
 ## Develop
 
 ```sh
