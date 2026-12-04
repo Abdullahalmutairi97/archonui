@@ -3,6 +3,10 @@
 A desktop app for running coding-agent CLIs side by side in one tiled workspace, with a built-in editor,
 file tree, git panel, terminal and browser.
 
+![ArchonUI with three agent chats tiled side by side](https://abdullahalmutairi.dev/archonui/workspace.webp)
+
+**[Watch the video demo](https://abdullahalmutairi.dev/archonui/)**
+
 > **Beta.** It works day to day for the author, but expect rough edges and breaking changes. Bug reports are welcome.
 
 **Supported agents:** Claude Code, Codex CLI, Gemini CLI, OpenCode, Pi.
