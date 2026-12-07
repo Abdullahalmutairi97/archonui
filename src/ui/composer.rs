@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     app::workspace::RightTab,
-    engine::{attach::human_size, Capabilities, Event, Mode},
+    engine::{attach::{human_size, Kind}, Capabilities, Event, Mode},
 };
 use gpui::{
     anchored, canvas, deferred, div, point, prelude::*, AnyElement, App, ClickEvent, Context, Corner, Entity,
@@ -175,18 +175,17 @@ impl Shell {
             .enumerate()
             .map(|(index, a)| {
                 let (shell, id) = (shell.clone(), id.clone());
+                let card = AttachmentCard::new(
+                    SharedString::from(format!("composer-att-{id}-{index}")),
+                    a.name.clone(),
+                    human_size(a.size),
+                    CardVariant::Composer,
+                    theme,
+                );
+                let card = if a.kind == Kind::Image { card.thumbnail(a.path.clone()) } else { card };
                 div()
                     .flex_none()
-                    .child(
-                        AttachmentCard::new(
-                            SharedString::from(format!("composer-att-{id}-{index}")),
-                            a.name.clone(),
-                            human_size(a.size),
-                            CardVariant::Composer,
-                            theme,
-                        )
-                        .on_remove(move |_, cx| shell.update(cx, |this, cx| this.remove_attachment(&id, index, cx))),
-                    )
+                    .child(card.on_remove(move |_, cx| shell.update(cx, |this, cx| this.remove_attachment(&id, index, cx))))
                     .into_any_element()
             })
             .collect();
@@ -388,6 +387,11 @@ impl Shell {
         if let Some(draft) = self.state.session(id).map(|s| s.draft.clone()).filter(|d| !d.is_empty()) {
             input.update(cx, |input, cx| input.set_text(&draft, cx));
         }
+        // The input's paste key binding runs before any key handler, so the hook is how a paste reaches here.
+        let (shell, key) = (cx.entity().downgrade(), id.to_string());
+        input.update(cx, |input, _| {
+            input.set_on_paste(move |cx| shell.update(cx, |this, cx| this.paste_attachment(&key, cx)).unwrap_or(false));
+        });
         let key = id.to_string();
         let sub = cx.subscribe(&input, move |this, input, ev: &TextInputEvent, cx| match ev {
             TextInputEvent::Changed => {
@@ -673,7 +677,6 @@ impl Shell {
             "tab" if plain => self.complete_palette(&id, cx),
             "up" if plain => self.move_palette(&id, -1, cx),
             "down" if plain => self.move_palette(&id, 1, cx),
-            "v" if mods.control || mods.platform => self.paste_image(&id, cx),
             "p" if mods.control || mods.platform => self.pin_selected_model(&id, cx),
             _ => false,
         }

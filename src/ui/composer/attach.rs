@@ -77,10 +77,21 @@ impl Shell {
         cx.notify();
     }
 
-    /// Ctrl+V with an image on the clipboard: saves it into the session's attachments and attaches it.
-    /// Returns false when the clipboard holds no image, so the text paste goes ahead.
-    pub(super) fn paste_image(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+    /// Ctrl+V with files or an image on the clipboard: attaches the files, or saves the image into the
+    /// session's attachments and attaches that. Returns false for anything else, so the text paste goes ahead.
+    pub(super) fn paste_attachment(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let copied = copied_files();
+        if !copied.is_empty() {
+            self.add_files(id, &copied, cx);
+            return true;
+        }
         let Some(item) = cx.read_from_clipboard() else { return false };
+        // A copied file that only reached us as text. Paths that don't exist are just text about files.
+        let named = item.text().map_or_else(Vec::new, |text| file_uris(&text));
+        if !named.is_empty() && named.iter().all(|path| path.exists()) {
+            self.add_files(id, &named, cx);
+            return true;
+        }
         let Some(image) = item.entries().iter().find_map(|e| match e {
             ClipboardEntry::Image(image) => Some(image),
             ClipboardEntry::String(_) => None,
@@ -312,9 +323,128 @@ fn short_folder(folder: &Path, cwd: &Path, home: Option<&Path>) -> String {
     }
 }
 
+/// The file paths in a file manager's clipboard text: `file:` addresses, one per line, under the
+/// "copy" or "cut" line GNOME's format starts with. Empty unless every line is a local file.
+fn file_uris(text: &str) -> Vec<PathBuf> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).peekable();
+    if lines.peek().is_some_and(|l| matches!(*l, "copy" | "cut")) {
+        lines.next();
+    }
+    lines.map(file_uri).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// The local path of a `file:` address; `None` for other addresses and for files on another host.
+fn file_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file:")?;
+    let path = match rest.strip_prefix("//") {
+        Some(authority) => {
+            let slash = authority.find('/')?;
+            if !matches!(&authority[..slash], "" | "localhost") {
+                return None;
+            }
+            &authority[slash..]
+        }
+        None => rest,
+    };
+    let bytes = percent_decode(path);
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    };
+    // `file:///C:/x` is `C:/x` on Windows.
+    #[cfg(not(unix))]
+    let path = PathBuf::from(String::from_utf8_lossy(&bytes).trim_start_matches('/'));
+    Some(path)
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The files a file manager put on the clipboard. GPUI only reads a clipboard's text and images, so the
+/// list comes from the desktop's clipboard tool. Empty without one, or when no files were copied.
+#[cfg(target_os = "linux")]
+fn copied_files() -> Vec<PathBuf> {
+    const FILE_TYPES: [&str; 2] = ["text/uri-list", "x-special/gnome-copied-files"];
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let (tool, list, read): (&str, &[&str], &[&str]) = if wayland {
+        ("wl-paste", &["--list-types"], &["--no-newline", "--type"])
+    } else {
+        ("xclip", &["-selection", "clipboard", "-o", "-target", "TARGETS"], &["-selection", "clipboard", "-o", "-target"])
+    };
+    let Some(types) = tool_output(tool, list, None) else { return Vec::new() };
+    let types = String::from_utf8_lossy(&types);
+    let Some(kind) = FILE_TYPES.into_iter().find(|t| types.lines().any(|l| l.trim() == *t)) else { return Vec::new() };
+    tool_output(tool, read, Some(kind)).map_or_else(Vec::new, |list| file_uris(&String::from_utf8_lossy(&list)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copied_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// What a clipboard tool prints, or `None` if it is missing, fails or takes too long: this runs on the
+/// UI thread, and an unresponsive clipboard owner must not freeze the app.
+#[cfg(target_os = "linux")]
+fn tool_output(tool: &str, args: &[&str], last: Option<&str>) -> Option<Vec<u8>> {
+    use std::{io::Read, process::{Command, Stdio}, sync::mpsc, time::Duration};
+    let mut child = Command::new(tool)
+        .args(args)
+        .args(last)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(Duration::from_secs(1));
+    if out.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    out.ok().filter(|_| status.success())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_file_lists_become_paths() {
+        assert_eq!(file_uris("file:///home/a/b.png\r\nfile:///tmp/my%20notes.txt\r\n"), [Path::new("/home/a/b.png"), Path::new("/tmp/my notes.txt")]);
+        assert_eq!(file_uris("copy\nfile://localhost/tmp/%D8%A7.png"), [Path::new("/tmp/ا.png")]);
+        assert_eq!(file_uris("# a comment\nfile:/tmp/100%.txt"), [Path::new("/tmp/100%.txt")]);
+    }
+
+    #[test]
+    fn clipboard_text_that_is_not_only_local_files_stays_text() {
+        for text in ["", "hello", "/tmp/a.png", "copy", "https://a.b/c.png", "file://server/share/a.png", "file:///tmp/a\nand some words"] {
+            assert!(file_uris(text).is_empty(), "{text}");
+        }
+    }
 
     #[test]
     fn recent_file_folders_are_shown_short() {

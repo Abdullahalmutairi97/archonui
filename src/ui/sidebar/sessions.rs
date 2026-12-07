@@ -68,9 +68,8 @@ pub(in crate::ui) fn dot(theme: &Theme, state: sigil::SessionState, surface: Hsl
     sigil::status_dot_sized(state, &colours, 5., 1.5)
 }
 
-/// The New session button's plus and the small screen beside "New on <device>".
+/// The New session button's plus.
 const PLUS: &str = "M8 3v10M3 8h10";
-const DEVICE: &str = "M2 3h12v8H2zM6 14h4M8 11v3";
 
 impl Shell {
     /// The whole Sessions view: the button, the search box and the groups.
@@ -101,7 +100,6 @@ impl Shell {
             .flex_col()
             .gap(px(10.))
             .child(self.new_session_button(cx))
-            .children(self.new_remote_buttons(cx))
             .when_some(search, |col, input| col.child(search_box(&input, &theme)))
             .child(list)
             .into_any_element()
@@ -190,35 +188,6 @@ impl Shell {
                         .child(hint),
                 )
             })
-    }
-
-    /// "New on <device>" for each connected device, under the New session button. Nothing while
-    /// sharing is off or no device is connected.
-    fn new_remote_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let devices = self.connected_devices();
-        if devices.is_empty() {
-            return None;
-        }
-        let theme = &self.theme;
-        let (line2, muted, fg) = (theme.line2.to_hsla(), theme.muted.to_hsla(), theme.fg.to_hsla());
-        let buttons = devices.into_iter().map(|(id, name)| {
-            div()
-                .id(ElementId::Name(format!("new-on-{id}").into()))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .text_color(muted)
-                .cursor_pointer()
-                .hover(move |s| s.bg(line2).text_color(fg))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.new_remote_chat(&id, cx)))
-                .child(stroke_icon(DEVICE, 12., 1.4, muted))
-                .child(format!("New on {name}"))
-        });
-        Some(div().flex().flex_col().gap(px(2.)).children(buttons).into_any_element())
     }
 
     fn session_row(&self, entry: &Entry, rename: Option<&Entity<TextInput>>, cx: &mut Context<Self>) -> AnyElement {

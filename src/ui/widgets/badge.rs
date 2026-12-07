@@ -176,11 +176,13 @@ impl RenderOnce for AttachmentCard {
         let name = display_name(&self.full);
 
         let thumbnail = match (&badge, self.thumbnail) {
-            (Badge::Image, Some(source)) => img(source)
+            // The whole picture, on the tile colour. `Cover` would paint past these bounds, over the text.
+            (Badge::Image, Some(source)) => div()
                 .flex_none()
                 .size(thumb)
                 .rounded(px(if composer { 6. } else { 5. }))
-                .object_fit(ObjectFit::Cover)
+                .bg(c.tile)
+                .child(img(source).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element(),
             (Badge::Image, None) => div()
                 .flex_none()

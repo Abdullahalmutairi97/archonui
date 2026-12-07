@@ -4,7 +4,7 @@
 
 mod edit;
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
     actions, black, div, fill, point, prelude::*, relative, size, App, AvailableSpace,
@@ -164,6 +164,8 @@ pub struct TextInput {
     /// Scroll to the caret on the next paint. Set by edits and moves, cleared by the wheel.
     follow_caret: bool,
     layout: Option<Layout>,
+    /// Gets the first look at a paste; returning true means it took the clipboard's content.
+    on_paste: Option<Rc<dyn Fn(&mut App) -> bool>>,
     _blur: Subscription,
 }
 
@@ -275,6 +277,7 @@ impl TextInput {
             scroll_x: px(0.),
             follow_caret: true,
             layout: None,
+            on_paste: None,
             _blur: blur,
         }
     }
@@ -294,6 +297,10 @@ impl TextInput {
     }
 
     /// Replaces the text shown while the field is empty.
+    pub fn set_on_paste(&mut self, hook: impl Fn(&mut App) -> bool + 'static) {
+        self.on_paste = Some(Rc::new(hook));
+    }
+
     pub fn set_placeholder(&mut self, placeholder: SharedString, cx: &mut Context<Self>) {
         self.config.placeholder = placeholder;
         cx.notify();
@@ -355,8 +362,11 @@ impl TextInput {
                 }
             }
             Cmd::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.edit.insert_text(&text);
+                let taken = self.on_paste.clone().is_some_and(|hook| hook(cx));
+                if !taken {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.edit.insert_text(&text);
+                    }
                 }
             }
             Cmd::Undo => {
