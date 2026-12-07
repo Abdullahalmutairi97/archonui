@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{OnceLock, RwLock},
 };
 
 use serde::{Deserialize, Serialize};
@@ -304,20 +304,33 @@ pub const BUILTIN: &[Preset] = &[
     ),
 ];
 
-/// Every theme: the built-in ones, then the theme files in the config dir's `themes` folder, read once
-/// at startup. A file whose id matches a built-in theme replaces it.
+/// Every theme: the built-in ones, then the theme files in the config dir's `themes` folder. A file
+/// whose id matches a built-in theme replaces it. Read at startup and again by [`reload_presets`].
 pub fn presets() -> &'static [Preset] {
-    static ALL: OnceLock<Vec<Preset>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        let mut all: Vec<Preset> = BUILTIN.to_vec();
-        for theme in user_themes(&crate::app::persist::Paths::current().config) {
-            match all.iter_mut().find(|p| p.id == theme.id) {
-                Some(slot) => *slot = theme,
-                None => all.push(theme),
-            }
+    *registry().read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn registry() -> &'static RwLock<&'static [Preset]> {
+    static ALL: OnceLock<RwLock<&'static [Preset]>> = OnceLock::new();
+    ALL.get_or_init(|| RwLock::new(load_presets()))
+}
+
+fn load_presets() -> &'static [Preset] {
+    let mut all: Vec<Preset> = BUILTIN.to_vec();
+    for theme in user_themes(&crate::app::persist::Paths::current().config) {
+        match all.iter_mut().find(|p| p.id == theme.id) {
+            Some(slot) => *slot = theme,
+            None => all.push(theme),
         }
-        all
-    })
+    }
+    // Saving or deleting a theme is rare, so the replaced list is leaked rather than tracked.
+    Box::leak(all.into_boxed_slice())
+}
+
+/// Picks up theme files added or removed since the last read.
+pub fn reload_presets() {
+    let fresh = load_presets();
+    *registry().write().unwrap_or_else(|e| e.into_inner()) = fresh;
 }
 
 /// The theme with `id`, or the default when no theme has it (a deleted theme file).
@@ -340,6 +353,124 @@ pub fn user_themes(config: &Path) -> Vec<Preset> {
             file.into_preset(config)
         })
         .collect()
+}
+
+/// Whether `id` is a theme the user saved, that is, a file in `config/themes` rather than a built-in.
+pub fn is_user_theme(config: &Path, id: &str) -> bool {
+    theme_path(config, id).is_file() && !BUILTIN.iter().any(|p| p.id == id)
+}
+
+fn theme_path(config: &Path, id: &str) -> PathBuf {
+    config.join("themes").join(format!("{id}.json"))
+}
+
+/// A theme id for `name`: lowercase letters and digits joined by dashes, made unique among the themes
+/// there are. `None` when the name has no letters or digits.
+pub fn theme_id_for(name: &str) -> Option<String> {
+    let slug = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() || !slug.is_ascii() {
+        return None;
+    }
+    let taken = |id: &str| presets().iter().any(|p| p.id == id);
+    let mut id = slug.clone();
+    let mut n = 2;
+    while taken(&id) {
+        id = format!("{slug}-{n}");
+        n += 1;
+    }
+    Some(id)
+}
+
+impl Rgba {
+    /// The colour as theme files write it: `#rrggbb`, or `rgba(r,g,b,a)` when it is see-through.
+    pub fn css(self) -> String {
+        if self.a >= 1.0 {
+            format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        } else {
+            format!("rgba({},{},{},{})", self.r, self.g, self.b, (self.a * 100.0).round() / 100.0)
+        }
+    }
+}
+
+/// Writes the look `theme` currently has (its colours with the user's edits, the font choice, the
+/// wallpaper and logo) as a theme file named `name`, and reloads the theme list. Returns the new id.
+/// Colour edits to derived tokens (borders, selection rings) are not kept: a theme file has no place
+/// for them.
+pub fn save_user_theme(
+    config: &Path,
+    name: &str,
+    base: &Preset,
+    theme: &Theme,
+    choice: &FontChoice,
+    wallpaper: Option<&Path>,
+) -> std::io::Result<String> {
+    let name = name.trim();
+    let id = theme_id_for(name).ok_or_else(|| std::io::Error::other("Give the theme a name with letters or digits"))?;
+    let c = |colour: Rgba| serde_json::Value::String(colour.css());
+    let colors = serde_json::json!({
+        "bg": c(theme.bg), "fg": c(theme.fg), "muted": c(theme.muted), "faint": c(theme.faint),
+        "acc": c(theme.acc), "acc2": c(theme.acc2), "deep": c(theme.deep), "alt": c(theme.alt),
+        "on": c(theme.on), "soft": c(theme.soft),
+    });
+    let tune = serde_json::json!({
+        "tile": c(theme.tile), "panel": c(theme.panel), "pop": c(theme.pop), "fg": c(theme.fg),
+        "muted": c(theme.muted), "faint": c(theme.faint), "soft": c(theme.soft), "acc": c(theme.acc),
+    });
+    let [g0, g1, g2] = theme.gradient;
+    // The active pairing comes first, carrying any font the user picked over it; the others follow.
+    let active = choice.pairing % base.pairings.len();
+    let family = |picked: &Option<String>, fallback: &'static str| {
+        picked.as_deref().and_then(fonts::bundled_family).unwrap_or(fallback)
+    };
+    let mut pairs = vec![FontPair {
+        label: family(&choice.display, base.pairings[active].label),
+        display: family(&choice.display, base.pairings[active].display),
+        ui: family(&choice.ui, base.pairings[active].ui),
+    }];
+    pairs.extend(base.pairings.iter().enumerate().filter(|(i, _)| *i != active).map(|(_, p)| *p));
+    let fonts: Vec<_> = pairs.iter().map(|p| serde_json::json!({"label": p.label, "display": p.display, "ui": p.ui})).collect();
+    // A file inside the backgrounds or logos folder is named by its file name, so the config dir can move.
+    let relative = |path: &Path, dir: &str| match path.strip_prefix(config.join(dir)) {
+        Ok(rest) => rest.display().to_string(),
+        Err(_) => path.display().to_string(),
+    };
+    let wallpaper = wallpaper.map(Path::to_path_buf).or_else(|| Some(PathBuf::from(&theme.wallpaper)).filter(|p| p.is_file()));
+    let mut file = serde_json::json!({
+        "id": id,
+        "name": name,
+        "colors": colors,
+        "tune": tune,
+        "gradient": [c(g0), c(g1), c(g2)],
+        "pixelated": theme.render == Render::Pixelated,
+        "fonts": fonts,
+    });
+    if let Some(wallpaper) = wallpaper {
+        file["wallpaper"] = relative(&wallpaper, "backgrounds").into();
+    }
+    if theme.logo != DEFAULT_LOGO {
+        file["logo"] = relative(Path::new(&theme.logo), "logos").into();
+    }
+    let dir = config.join("themes");
+    crate::store::create_private_dir(&dir)?;
+    std::fs::write(theme_path(config, &id), serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?)?;
+    reload_presets();
+    Ok(id)
+}
+
+/// Deletes a theme the user saved. Built-in themes are left alone. Wallpapers and logos stay.
+pub fn delete_user_theme(config: &Path, id: &str) -> std::io::Result<()> {
+    if !is_user_theme(config, id) {
+        return Err(std::io::Error::other("Only themes you saved can be deleted"));
+    }
+    std::fs::remove_file(theme_path(config, id))?;
+    reload_presets();
+    Ok(())
 }
 
 /// A theme file: `{"id", "name", "colors": {bg, fg, muted, faint, acc, acc2, deep, alt, on, soft},
